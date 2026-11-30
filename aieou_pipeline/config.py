@@ -31,9 +31,13 @@ DEFAULTS = {
         "timeout_s": 120,
         "save_html": True,
     },
+    "system_prompt": {"text": "", "file": ""},
     "providers": {},
     "surfaces": {},
 }
+
+# Provider types that are search engines: a system prompt does not apply to them.
+SEARCH_TYPES = {"serpapi"}
 
 
 def _merge(base: dict, extra: dict) -> dict:
@@ -60,6 +64,14 @@ def load(path: str, dry_run: bool = False) -> dict:
     cfg["run"]["data_dir"] = str(data_dir)
     cfg["dry_run"] = dry_run
 
+    sp = cfg["system_prompt"]
+    if sp.get("file"):
+        sp_path = (base / sp["file"]).resolve()
+        if not sp_path.is_file():
+            raise SystemExit(f"config: system_prompt.file not found: {sp_path}")
+        sp["text"] = sp_path.read_text(encoding="utf-8")
+    shared_system = sp["text"].strip()
+
     if not cfg["surfaces"]:
         raise SystemExit("config: define at least one [surfaces.<name>] section")
     for name, surface in cfg["surfaces"].items():
@@ -69,4 +81,8 @@ def load(path: str, dry_run: bool = False) -> dict:
         surface["name"] = name
         surface.setdefault("params", {})
         surface.setdefault("price_per_1000", 0.0)
+        provider_type = cfg["providers"].get(surface["provider"], {}).get("type", surface["provider"])
+        if provider_type not in SEARCH_TYPES:
+            # A surface's own `system` wins; otherwise it gets the shared one.
+            surface.setdefault("system", shared_system)
     return cfg

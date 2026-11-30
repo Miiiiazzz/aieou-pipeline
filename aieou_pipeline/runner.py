@@ -33,6 +33,11 @@ class RateLimiter:
         time.sleep(max(0.0, start - now))
 
 
+def requests_per_hour(settings: dict) -> float:
+    """Hourly request cap for a provider: searches_per_hour or requests_per_minute."""
+    return settings.get("searches_per_hour") or 60 * settings.get("requests_per_minute", 0)
+
+
 def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
 
@@ -45,15 +50,17 @@ def _raw_path(root: pathlib.Path, job: dict, suffix: str) -> pathlib.Path:
     return folder / f"{case}_r{job['repeat']}{suffix}"
 
 
-def _work(job, surface, provider, limiter, run_cfg, root, abort) -> dict:
+def _work(job, surface, provider, limiter, slots, run_cfg, root, abort) -> dict:
     result, attempts, requested_at, interrupted = None, 0, None, False
+    timeout_s = provider.settings.get("timeout_s", run_cfg["timeout_s"])
     while attempts < run_cfg["max_attempts"]:
         if abort.is_set():
             break
         limiter.wait()
         attempts += 1
         requested_at = _now()
-        result = provider.fetch(surface, job["user_prompt"], run_cfg["timeout_s"])
+        with slots:
+            result = provider.fetch(surface, job["user_prompt"], timeout_s)
         if result.outcome in ("ok", "fail"):
             break
         if result.outcome == "abort":
@@ -128,36 +135,52 @@ def run(cfg: dict, conn: sqlite3.Connection, max_searches: int = 0,
         print("Nothing to do: no pending jobs. Run `plan` first, or check `status`.")
         return
 
-    providers, limiters = {}, {}
-    for name in {cfg["surfaces"][j["surface"]]["provider"] for j in jobs}:
-        providers[name] = get_provider(name, cfg)
-        providers[name].check_ready()
-        per_hour = 0 if cfg["dry_run"] else cfg["providers"].get(name, {}).get("searches_per_hour", 0)
-        limiters[name] = RateLimiter(per_hour)
+    providers, limiters, slots, aborts = {}, {}, {}, {}
+    for name in sorted({cfg["surfaces"][j["surface"]]["provider"] for j in jobs}):
+        provider = get_provider(name, cfg)
+        try:
+            provider.check_ready()
+        except SystemExit as exc:
+            # One source not being ready (no key, server down) does not hold up the others.
+            print(f"SKIPPING provider '{name}': {exc}")
+            continue
+        settings = cfg["providers"].get(name, {})
+        providers[name] = provider
+        limiters[name] = RateLimiter(0 if cfg["dry_run"] else requests_per_hour(settings))
+        # max_concurrent caps parallel requests to one provider (e.g. a local GPU server).
+        slots[name] = threading.BoundedSemaphore(settings.get("max_concurrent") or run_cfg["workers"])
+        aborts[name] = threading.Event()
+    jobs = [j for j in jobs if cfg["surfaces"][j["surface"]]["provider"] in providers]
+    if not jobs:
+        raise SystemExit("No provider is ready; nothing was sent.")
 
     label = "DRY RUN (mock data, no API calls)" if cfg["dry_run"] else "LIVE"
     print(f"{label}: {len(jobs)} searches, {run_cfg['workers']} workers")
-    abort, counts, started = threading.Event(), {}, time.monotonic()
-    last_abort_error = None
+    counts, started = {}, time.monotonic()
+    abort_errors = {}
 
     with ThreadPoolExecutor(max_workers=run_cfg["workers"]) as pool:
         futures = []
         for job in jobs:
             surface = cfg["surfaces"][job["surface"]]
-            futures.append(pool.submit(_work, job, surface, providers[surface["provider"]],
-                                       limiters[surface["provider"]], run_cfg, root, abort))
+            name = surface["provider"]
+            futures.append(pool.submit(_work, job, surface, providers[name], limiters[name],
+                                       slots[name], run_cfg, root, aborts[name]))
         for n, future in enumerate(as_completed(futures), start=1):
             done = future.result()
             outcome = _record(conn, cfg["surfaces"][done["job"]["surface"]], done)
             counts[outcome] = counts.get(outcome, 0) + 1
             if outcome == "aborted":
-                last_abort_error = done["result"].error
+                surface = cfg["surfaces"][done["job"]["surface"]]
+                abort_errors[surface["provider"]] = done["result"].error
             if n % 25 == 0 or n == len(jobs):
                 elapsed = time.monotonic() - started
                 print(f"  {n}/{len(jobs)}  {counts}  {elapsed:.0f}s")
 
-    if abort.is_set():
-        print(f"STOPPED EARLY: {last_abort_error}")
+    stopped = [name for name, event in aborts.items() if event.is_set()]
+    for name in stopped:
+        print(f"STOPPED EARLY ({name}): {abort_errors.get(name)}")
+    if stopped:
         print("Unfinished jobs are still pending. Fix the problem and run again.")
     if counts.get("failed"):
         print("Some jobs failed. See `status`; retry them with `run --retry-failed`.")
