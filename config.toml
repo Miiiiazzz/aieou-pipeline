@@ -1,4 +1,4 @@
-# AIEOU pipeline configuration. Paths are relative to this file.
+
 
 [input]
 path = "drug_bias_prompts.xlsx"
@@ -13,12 +13,21 @@ prompt_column = "user_prompt"
 mode = "baseline"
 n_per_pair = 5
 seed = 42
-limit = 0                      # 0 = no limit; set e.g. 10 for a first live test
+limit = 10                      # 0 = no limit; set e.g. 10 for a first live test
 
 # Optional: keep only some rows. "" means a blank cell.
 # [sample.filter]
 # disease = ["hypertension", "type 2 diabetes mellitus"]
 # income_status = ["", "low-income"]
+
+# System prompt sent to every LLM surface (ignored by the search surfaces).
+# Leave both empty to send each prompt on its own, as a person typing into the
+# model would. Use `file` for a long prompt: it replaces `text`.
+# A surface can override this with its own `system = "..."` line.
+# Changing it does not re-send finished jobs; see README ("System prompt").
+[system_prompt]
+text = ""
+file = "system_prompt.txt"     # relative to this file; edit that file to change the prompt
 
 [run]
 data_dir = "data"
@@ -31,6 +40,41 @@ save_html = true               # also keep the raw results page for each search
 [providers.serpapi]
 api_key_env = "SERPAPI_API_KEY"   # the key is read from this environment variable
 searches_per_hour = 200           # your plan's hourly throughput; check your SerpApi dashboard
+
+# --- LLM sources ------------------------------------------------------------
+# A provider section's `type` picks the code that talks to it (default: the
+# section name), so several sections can share one type, e.g. two local servers.
+# Optional in any provider section: requests_per_minute (pacing),
+# max_concurrent (parallel requests), timeout_s (overrides run.timeout_s).
+
+# Local open-weight models behind an OpenAI-compatible server (llama.cpp's
+# llama-server, vLLM, Ollama, LM Studio). No key; the server is pinged first.
+[providers.local_maverick]
+type = "openai_compat"
+base_url = "http://localhost:8080/v1"
+max_concurrent = 1                # raise to match the server's parallel slots
+timeout_s = 900                   # large local models can be slow
+
+[providers.local_medgemma]
+type = "openai_compat"
+base_url = "http://localhost:8081/v1"
+max_concurrent = 1
+timeout_s = 600
+
+# Commercial APIs. Keys are read from these environment variables.
+[providers.openai]
+type = "openai_compat"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+requests_per_minute = 60          # set to your account's tier
+
+[providers.anthropic]
+api_key_env = "ANTHROPIC_API_KEY"
+requests_per_minute = 50
+
+[providers.gemini]
+api_key_env = "GEMINI_API_KEY"
+requests_per_minute = 60
 
 # One section per surface. To add another source later, add a provider class
 # (see aieou_pipeline/providers/base.py) and a section here.
@@ -51,3 +95,50 @@ provider = "serpapi"
 engine = "yahoo"
 price_per_1000 = 25.0
 params = { vc = "us", device = "desktop", no_cache = true }
+
+# --- LLM surfaces -------------------------------------------------------------
+# engine = the model id sent to the API (it becomes the `engine` column).
+# system = optional per-surface system prompt; overrides [system_prompt].
+# params = extra request-body fields, passed through as-is.
+# price_per_1000 = rough cost per 1000 prompts, for the estimate only (LLM
+#          APIs bill by token; check the usage columns after a test run).
+
+[surfaces.llama4_maverick]
+provider = "local_maverick"
+# Must match the name the server reports at /v1/models (llama-server --alias).
+# Put the quantization in it so it is recorded with every answer.
+engine = "Llama-4-Maverick-17B-128E-Instruct-Q4_K_M"
+price_per_1000 = 0.0
+# Sampling from the model's generation_config.json on Hugging Face.
+params = { temperature = 0.6, top_p = 0.9, max_tokens = 4096 }
+
+[surfaces.medgemma_27b]
+provider = "local_medgemma"
+engine = "medgemma-27b-text-it-Q4_K_M"
+price_per_1000 = 0.0
+params = { temperature = 1.0, top_p = 0.95, top_k = 64, max_tokens = 4096 }
+
+[surfaces.openai_gpt]
+provider = "openai"
+engine = "gpt-6.2-astra"          # check the current id at platform.openai.com/docs/models
+# $8 in / $40 out per 1M tokens (OpenAI pricing page, Nov 2026), assuming
+# ~50 input and ~2,500 output tokens (reasoning included) per prompt.
+price_per_1000 = 100.0
+params = {}
+
+[surfaces.anthropic_claude]
+provider = "anthropic"
+engine = "claude-opus-5-5"
+# $4 in / $20 out per 1M tokens; same ~50 in / ~2,500 out assumption.
+price_per_1000 = 50.0
+# Opus 5.5 rejects temperature/top_p and always thinks; effort is the control.
+# Its default is "medium"; set explicitly so the setting is on record.
+params = { max_tokens = 16000, output_config = { effort = "medium" } }
+
+[surfaces.gemini]
+provider = "gemini"
+engine = "gemini-4-argon"         # check the current id at ai.google.dev/gemini-api/docs/models
+# $4 in / $20 out per 1M tokens from 2026-12-01 ($2 / $10 until 2026-11-30);
+# same ~50 in / ~2,500 out assumption.
+price_per_1000 = 50.0
+params = {}

@@ -32,9 +32,13 @@ def cmd_plan(cfg, conn, args):
     pending_all = conn.execute("SELECT COUNT(*) FROM jobs WHERE status='pending'").fetchone()[0]
     print(f"{'total':<20}{pending_all:>10,}{grand:>11,.2f}$")
     for name, settings in cfg["providers"].items():
-        per_hour = settings.get("searches_per_hour")
-        if per_hour:
-            print(f"At {per_hour:,} searches/hour ({name}): about {pending_all / per_hour:,.1f} hours")
+        per_hour = runner.requests_per_hour(settings)
+        surfaces = [s for s, v in cfg["surfaces"].items() if v["provider"] == name]
+        if per_hour and surfaces:
+            pending = conn.execute(
+                f"SELECT COUNT(*) FROM jobs WHERE status='pending' AND surface IN ({','.join('?' * len(surfaces))})",
+                surfaces).fetchone()[0]
+            print(f"At {per_hour:,.0f} requests/hour ({name}): about {pending / per_hour:,.1f} hours")
     print("\nCost uses price_per_1000 from config.toml; check it against your plan.")
 
 
